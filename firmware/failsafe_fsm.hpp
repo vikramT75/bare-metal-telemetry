@@ -175,6 +175,15 @@ public:
         return {};
     }
 
+    TransitionEvent on_ring_overflow() noexcept {
+        degraded_clear_streak_ = 0u;
+        recovery_streak_ = 0u;
+        if (state_ == FsmState::Nominal || state_ == FsmState::Recovery) {
+            return transition(FsmState::Degraded, FaultReason::RingOverflow);
+        }
+        return {};
+    }
+
     FsmState state() const noexcept { return state_; }
     FaultReason fault_reason() const noexcept { return fault_reason_; }
     bool safe_outputs_latched() const noexcept {

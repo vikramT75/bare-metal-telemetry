@@ -95,7 +95,8 @@ void handle_decoded_frame(uint32_t now_ms, const uint8_t* raw, size_t raw_len,
 } // namespace
 
 extern "C" void SysTick_Handler() {
-    g_uptime_ms.fetch_add(1u, std::memory_order_relaxed);
+    const uint32_t ticks = g_uptime_ms.load(std::memory_order_relaxed);
+    g_uptime_ms.store(ticks + 1u, std::memory_order_relaxed);
 }
 
 extern "C" void UART0_IRQHandler() {
@@ -114,9 +115,15 @@ int main() {
     send_status_ack(g_uptime_ms.load(std::memory_order_relaxed), 0u);
 
     uint32_t last_tick_seen = g_uptime_ms.load(std::memory_order_relaxed);
+    uint32_t last_overflow_count = 0u;
     while (true) {
         const uint32_t now_ms = g_uptime_ms.load(std::memory_order_relaxed);
         const size_t ring_occ_pct = g_rx_ring.occupancy_percent();
+        const uint32_t ovf_now = g_rx_ring.overflow_count();
+        if (ovf_now != last_overflow_count) {
+            last_overflow_count = ovf_now;
+            send_fault_alert(now_ms, g_fsm.on_ring_overflow());
+        }
 
         uint8_t byte = 0u;
         while (g_rx_ring.pop(byte)) {

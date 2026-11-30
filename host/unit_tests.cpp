@@ -213,6 +213,13 @@ void test_protocol_and_fsm() {
     assert(ev.changed && ev.new_state == failsafe::FsmState::Failsafe);
     assert(ev.reason == failsafe::FaultReason::LinkTimeout);
 
+    // Direct ring-overflow escalation from NOMINAL -> DEGRADED
+    failsafe::FailsafeFsm fsm3;
+    (void)fsm3.on_valid_frame(10u, 0u, true, 3300u, 0u);
+    ev = fsm3.on_ring_overflow();
+    assert(ev.changed && ev.new_state == failsafe::FsmState::Degraded);
+    assert(ev.reason == failsafe::FaultReason::RingOverflow);
+
     std::printf("[PASS] Protocol serialization, CRC rejection, and Failsafe FSM transitions\n");
 }
 
