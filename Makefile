@@ -9,6 +9,7 @@ ELF       := $(BUILD_DIR)/telemetry_fw.elf
 BIN       := $(BUILD_DIR)/telemetry_fw.bin
 MAP       := $(BUILD_DIR)/telemetry_fw.map
 UNIT_BIN  := $(BUILD_DIR)/unit_tests
+HARNESS   := $(BUILD_DIR)/fault_harness
 
 CRC_BITWISE ?= 0
 
@@ -24,15 +25,17 @@ LDFLAGS   := -T linker.ld -nostdlib -Wl,--gc-sections -Wl,-Map=$(MAP)
 
 SRCS      := firmware/startup.cpp firmware/main.cpp
 OBJS      := $(patsubst firmware/%.cpp,$(BUILD_DIR)/%.o,$(SRCS))
+SHARED_HDRS := firmware/cobs.hpp firmware/crc16.hpp firmware/failsafe_fsm.hpp \
+               firmware/protocol.hpp firmware/ring_buffer.hpp
 
-.PHONY: all clean size qemu test-unit
+.PHONY: all clean size qemu test-unit test-harness test
 
-all: $(ELF) $(BIN) size
+all: $(ELF) $(BIN) $(HARNESS) size
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: firmware/%.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: firmware/%.cpp $(SHARED_HDRS) firmware/hal_lm3s6965.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(ELF): $(OBJS) linker.ld
@@ -41,11 +44,19 @@ $(ELF): $(OBJS) linker.ld
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
 
-$(UNIT_BIN): host/unit_tests.cpp firmware/cobs.hpp firmware/crc16.hpp firmware/ring_buffer.hpp firmware/protocol.hpp firmware/failsafe_fsm.hpp | $(BUILD_DIR)
+$(UNIT_BIN): host/unit_tests.cpp $(SHARED_HDRS) | $(BUILD_DIR)
+	$(HOST_CXX) $(HOST_FLAGS) $< -o $@
+
+$(HARNESS): host/fault_harness.cpp $(SHARED_HDRS) | $(BUILD_DIR)
 	$(HOST_CXX) $(HOST_FLAGS) $< -o $@
 
 test-unit: $(UNIT_BIN)
 	./$(UNIT_BIN)
+
+test-harness: $(ELF) $(HARNESS)
+	./$(HARNESS) $(ELF)
+
+test: test-unit test-harness
 
 size: $(ELF)
 	$(SIZE) -A $<
