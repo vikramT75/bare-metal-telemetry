@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdint>
 
 extern "C" {
@@ -37,6 +38,53 @@ extern "C" void Default_Handler() {
     while (true) {
         __asm__ volatile("wfi");
     }
+}
+
+extern "C" __attribute__((optimize("no-tree-loop-distribute-patterns")))
+void* memset(void* dst, int value, size_t count) {
+    auto* p = static_cast<uint8_t*>(dst);
+    const auto byte = static_cast<uint8_t>(value);
+    for (size_t i = 0u; i < count; ++i) {
+        p[i] = byte;
+    }
+    return dst;
+}
+
+extern "C" __attribute__((optimize("no-tree-loop-distribute-patterns")))
+void* memcpy(void* dst, const void* src, size_t count) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0u; i < count; ++i) {
+        d[i] = s[i];
+    }
+    return dst;
+}
+
+extern "C" __attribute__((optimize("no-tree-loop-distribute-patterns")))
+void* memmove(void* dst, const void* src, size_t count) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    if (d < s) {
+        for (size_t i = 0u; i < count; ++i) {
+            d[i] = s[i];
+        }
+    } else if (d > s) {
+        for (size_t i = count; i > 0u; --i) {
+            d[i - 1u] = s[i - 1u];
+        }
+    }
+    return dst;
+}
+
+extern "C" int memcmp(const void* lhs, const void* rhs, size_t count) {
+    const auto* a = static_cast<const uint8_t*>(lhs);
+    const auto* b = static_cast<const uint8_t*>(rhs);
+    for (size_t i = 0u; i < count; ++i) {
+        if (a[i] != b[i]) {
+            return (a[i] < b[i]) ? -1 : 1;
+        }
+    }
+    return 0;
 }
 
 extern "C" void Reset_Handler() {
