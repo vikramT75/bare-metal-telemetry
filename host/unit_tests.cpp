@@ -1,5 +1,7 @@
 #include "../firmware/cobs.hpp"
 #include "../firmware/crc16.hpp"
+#include "../firmware/failsafe_fsm.hpp"
+#include "../firmware/protocol.hpp"
 #include "../firmware/ring_buffer.hpp"
 
 #include <array>
@@ -131,11 +133,95 @@ void test_ring_buffer() {
     std::printf("[PASS] SPSC RingBuffer 512B fill, overflow drop, and wraparound\n");
 }
 
+void test_protocol_and_fsm() {
+    protocol::SensorTelemetryPayload telem{};
+    telem.accel_xyz[0] = 0;
+    telem.accel_xyz[1] = -250;
+    telem.accel_xyz[2] = 1000;
+    telem.gyro_xyz[0] = 12;
+    telem.gyro_xyz[1] = -4;
+    telem.gyro_xyz[2] = 0;
+    telem.temp_c = 285;
+    telem.rail_mv = 3300u;
+
+    std::array<uint8_t, protocol::MAX_WIRE_FRAME_LEN> wire{};
+    const size_t wlen = protocol::build_struct_frame(
+        7u, protocol::PacketType::SensorTelemetry, telem, wire.data(), wire.size());
+    assert(wlen > 0u);
+    assert(wire[wlen - 1u] == wire::COBS_DELIMITER);
+
+    wire::CobsStreamDecoder<protocol::MAX_RAW_FRAME_LEN> dec;
+    const uint8_t* raw = nullptr;
+    size_t raw_len = 0u;
+    for (size_t i = 0u; i + 1u < wlen; ++i) {
+        assert(dec.feed(wire[i], raw, raw_len) == wire::CobsStatus::Incomplete);
+    }
+    assert(dec.feed(wire[wlen - 1u], raw, raw_len) == wire::CobsStatus::FrameReady);
+
+    protocol::RawFrameView view{};
+    assert(protocol::parse_raw_frame(raw, raw_len, view) == protocol::ParseResult::Ok);
+    assert(view.seq == 7u);
+    assert(view.type == protocol::PacketType::SensorTelemetry);
+
+    protocol::SensorTelemetryPayload decoded{};
+    assert(protocol::extract_payload(view, decoded));
+    assert(decoded.rail_mv == 3300u && decoded.accel_xyz[2] == 1000);
+
+    // Corrupt 1 byte inside raw frame and verify CRC rejection
+    std::array<uint8_t, protocol::MAX_RAW_FRAME_LEN> bad{};
+    std::memcpy(bad.data(), raw, raw_len);
+    bad[4] ^= 0x01u;
+    assert(protocol::parse_raw_frame(bad.data(), raw_len, view) ==
+           protocol::ParseResult::CrcMismatch);
+
+    // FSM transitions: BOOT -> NOMINAL -> DEGRADED -> FAILSAFE -> RECOVERY -> NOMINAL
+    failsafe::FailsafeFsm fsm;
+    assert(fsm.state() == failsafe::FsmState::Boot);
+    auto ev = fsm.on_valid_frame(10u, 0u, true, 3300u, 5u);
+    assert(ev.changed && ev.new_state == failsafe::FsmState::Nominal);
+
+    // 2 CRC errors -> DEGRADED; 5 CRC errors -> FAILSAFE
+    assert(!fsm.on_rx_error(12u).changed);
+    ev = fsm.on_rx_error(14u);
+    assert(ev.changed && ev.new_state == failsafe::FsmState::Degraded);
+    assert(!fsm.on_rx_error(16u).changed);
+    assert(!fsm.on_rx_error(18u).changed);
+    ev = fsm.on_rx_error(20u);
+    assert(ev.changed && ev.new_state == failsafe::FsmState::Failsafe);
+    assert(fsm.safe_outputs_latched());
+
+    // Hysteresis: requires 5 consecutive healthy frames before RECOVERY, then NOMINAL
+    for (uint8_t s = 1u; s <= 4u; ++s) {
+        ev = fsm.on_valid_frame(20u + s * 5u, s, true, 3300u, 5u);
+        assert(!ev.changed && fsm.state() == failsafe::FsmState::Failsafe);
+    }
+    ev = fsm.on_valid_frame(45u, 5u, true, 3300u, 5u);
+    assert(ev.changed && ev.new_state == failsafe::FsmState::Recovery);
+    ev = fsm.on_valid_frame(50u, 6u, true, 3300u, 5u);
+    assert(ev.changed && ev.new_state == failsafe::FsmState::Nominal);
+
+    // Brown-out trips FAILSAFE immediately
+    ev = fsm.on_valid_frame(60u, 7u, true, 2850u, 5u);
+    assert(ev.changed && ev.new_state == failsafe::FsmState::Failsafe);
+    assert(ev.reason == failsafe::FaultReason::BrownOut);
+
+    // Link timeout check from NOMINAL
+    failsafe::FailsafeFsm fsm2;
+    (void)fsm2.on_valid_frame(100u, 0u, true, 3300u, 0u);
+    assert(!fsm2.on_tick(149u, 0u).changed);
+    ev = fsm2.on_tick(150u, 0u);
+    assert(ev.changed && ev.new_state == failsafe::FsmState::Failsafe);
+    assert(ev.reason == failsafe::FaultReason::LinkTimeout);
+
+    std::printf("[PASS] Protocol serialization, CRC rejection, and Failsafe FSM transitions\n");
+}
+
 } // namespace
 
 int main() {
     test_crc16_vectors();
     test_cobs_roundtrips();
     test_ring_buffer();
+    test_protocol_and_fsm();
     return 0;
 }

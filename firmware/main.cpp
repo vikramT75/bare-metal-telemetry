@@ -1,6 +1,8 @@
 #include "cobs.hpp"
 #include "crc16.hpp"
+#include "failsafe_fsm.hpp"
 #include "hal_lm3s6965.hpp"
+#include "protocol.hpp"
 #include "ring_buffer.hpp"
 
 #include <array>
@@ -10,40 +12,84 @@
 namespace {
 
 wire::RingBuffer<uint8_t, 512> g_rx_ring;
-wire::CobsStreamDecoder<80> g_decoder;
+wire::CobsStreamDecoder<protocol::MAX_RAW_FRAME_LEN + 8u> g_decoder;
+failsafe::FailsafeFsm g_fsm;
 std::atomic<uint32_t> g_uptime_ms{0u};
+uint8_t g_tx_seq = 0u;
 
-bool run_boot_selftest() noexcept {
-    const uint8_t check[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
-    if (wire::crc16_ccitt(check, sizeof(check)) != 0x29B1u) {
-        return false;
+void send_status_ack(uint32_t now_ms, uint8_t acked_seq) noexcept {
+    protocol::StatusAckPayload ack{};
+    ack.state = static_cast<uint8_t>(g_fsm.state());
+    ack.fault_reason = static_cast<uint8_t>(g_fsm.fault_reason());
+    ack.acked_seq = acked_seq;
+    ack.consec_crc_errors = g_fsm.consec_crc_errors();
+    ack.uptime_ms = now_ms;
+    ack.valid_frames = g_fsm.valid_frames();
+    ack.crc_errors = g_fsm.crc_errors();
+    ack.seq_drops = g_fsm.seq_drops();
+    const uint32_t ovf = g_rx_ring.overflow_count();
+    ack.ring_overflows = static_cast<uint16_t>(ovf > 0xFFFFu ? 0xFFFFu : ovf);
+
+    std::array<uint8_t, protocol::MAX_WIRE_FRAME_LEN> wire_buf{};
+    const size_t n = protocol::build_struct_frame(
+        g_tx_seq++, protocol::PacketType::StatusAck, ack, wire_buf.data(), wire_buf.size());
+    if (n > 0u) {
+        hal::uart0_write(wire_buf.data(), n);
     }
-    const uint8_t sample[] = {0x01u, 0x00u, 0x2Au, 0x00u, 0xFFu};
-    std::array<uint8_t, 16> enc{};
-    const size_t enc_len = wire::cobs_encode(sample, sizeof(sample), enc.data(), enc.size());
-    if (enc_len == 0u) {
-        return false;
+}
+
+void send_fault_alert(uint32_t now_ms, const failsafe::TransitionEvent& ev) noexcept {
+    if (!ev.changed) {
+        return;
     }
-    wire::CobsStreamDecoder<16> dec;
-    const uint8_t* frame = nullptr;
-    size_t frame_len = 0u;
-    for (size_t i = 0u; i < enc_len; ++i) {
-        if (dec.feed(enc[i], frame, frame_len) != wire::CobsStatus::Incomplete) {
-            return false;
+    protocol::FaultAlertPayload alert{};
+    alert.new_state = static_cast<uint8_t>(ev.new_state);
+    alert.prev_state = static_cast<uint8_t>(ev.prev_state);
+    alert.fault_reason = static_cast<uint8_t>(ev.reason);
+    alert.last_seq = g_fsm.last_seq();
+    alert.uptime_ms = now_ms;
+    alert.rail_mv = g_fsm.last_rail_mv();
+    const uint32_t errs = g_fsm.crc_errors();
+    alert.crc_errors = static_cast<uint16_t>(errs > 0xFFFFu ? 0xFFFFu : errs);
+
+    std::array<uint8_t, protocol::MAX_WIRE_FRAME_LEN> wire_buf{};
+    const size_t n = protocol::build_struct_frame(
+        g_tx_seq++, protocol::PacketType::FaultAlert, alert, wire_buf.data(), wire_buf.size());
+    if (n > 0u) {
+        hal::uart0_write(wire_buf.data(), n);
+    }
+}
+
+void handle_decoded_frame(uint32_t now_ms, const uint8_t* raw, size_t raw_len,
+                          size_t ring_occ_pct) noexcept {
+    protocol::RawFrameView view{};
+    if (protocol::parse_raw_frame(raw, raw_len, view) != protocol::ParseResult::Ok) {
+        const auto ev = g_fsm.on_rx_error(now_ms);
+        send_fault_alert(now_ms, ev);
+        return;
+    }
+
+    failsafe::TransitionEvent ev{};
+    if (view.type == protocol::PacketType::SensorTelemetry) {
+        protocol::SensorTelemetryPayload telem{};
+        if (!protocol::extract_payload(view, telem)) {
+            send_fault_alert(now_ms, g_fsm.on_rx_error(now_ms));
+            return;
         }
-    }
-    if (dec.feed(wire::COBS_DELIMITER, frame, frame_len) != wire::CobsStatus::FrameReady) {
-        return false;
-    }
-    if (frame_len != sizeof(sample)) {
-        return false;
-    }
-    for (size_t i = 0u; i < frame_len; ++i) {
-        if (frame[i] != sample[i]) {
-            return false;
+        ev = g_fsm.on_valid_frame(now_ms, view.seq, true, telem.rail_mv, ring_occ_pct);
+    } else if (view.type == protocol::PacketType::Heartbeat) {
+        protocol::HeartbeatPayload hb{};
+        if (!protocol::extract_payload(view, hb)) {
+            send_fault_alert(now_ms, g_fsm.on_rx_error(now_ms));
+            return;
         }
+        ev = g_fsm.on_valid_frame(now_ms, view.seq, false, 0u, ring_occ_pct);
+    } else {
+        return;
     }
-    return true;
+
+    send_fault_alert(now_ms, ev);
+    send_status_ack(g_uptime_ms.load(std::memory_order_relaxed), view.seq);
 }
 
 } // namespace
@@ -62,31 +108,39 @@ extern "C" void UART0_IRQHandler() {
 int main() {
     hal::uart0_init(hal::SYSCLK_HZ, 115200u);
     hal::systick_init(hal::SYSCLK_HZ / 1000u);
-
-    if (!run_boot_selftest()) {
-        hal::uart0_puts("SELFTEST:FAIL\n");
-        while (true) {
-            hal::wfi();
-        }
-    }
-
     hal::enable_irq();
-    hal::uart0_puts("SELFTEST:OK\n");
 
+    // Emit initial BOOT status frame so host knows UART0 and SysTick are active.
+    send_status_ack(g_uptime_ms.load(std::memory_order_relaxed), 0u);
+
+    uint32_t last_tick_seen = g_uptime_ms.load(std::memory_order_relaxed);
     while (true) {
+        const uint32_t now_ms = g_uptime_ms.load(std::memory_order_relaxed);
+        const size_t ring_occ_pct = g_rx_ring.occupancy_percent();
+
         uint8_t byte = 0u;
         while (g_rx_ring.pop(byte)) {
-            const uint8_t* frame = nullptr;
-            size_t len = 0u;
-            if (g_decoder.feed(byte, frame, len) == wire::CobsStatus::FrameReady) {
-                std::array<uint8_t, 96> out{};
-                const size_t enc_len = wire::cobs_encode(frame, len, out.data(), out.size());
-                if (enc_len > 0u) {
-                    hal::uart0_write(out.data(), enc_len);
-                    hal::uart0_putc(wire::COBS_DELIMITER);
-                }
+            const uint8_t* raw_frame = nullptr;
+            size_t raw_len = 0u;
+            const wire::CobsStatus status = g_decoder.feed(byte, raw_frame, raw_len);
+            if (status == wire::CobsStatus::FrameError) {
+                const uint32_t err_ms = g_uptime_ms.load(std::memory_order_relaxed);
+                send_fault_alert(err_ms, g_fsm.on_rx_error(err_ms));
+            } else if (status == wire::CobsStatus::FrameReady) {
+                const uint32_t rx_ms = g_uptime_ms.load(std::memory_order_relaxed);
+                handle_decoded_frame(rx_ms, raw_frame, raw_len, ring_occ_pct);
             }
         }
-        hal::wfi();
+
+        if (now_ms != last_tick_seen) {
+            last_tick_seen = now_ms;
+            const auto ev = g_fsm.on_tick(now_ms, g_rx_ring.occupancy_percent());
+            send_fault_alert(now_ms, ev);
+        }
+
+        if (g_rx_ring.empty() &&
+            g_uptime_ms.load(std::memory_order_relaxed) == last_tick_seen) {
+            hal::wfi();
+        }
     }
 }

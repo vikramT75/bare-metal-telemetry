@@ -41,7 +41,7 @@ $(ELF): $(OBJS) linker.ld
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
 
-$(UNIT_BIN): host/unit_tests.cpp firmware/cobs.hpp firmware/crc16.hpp firmware/ring_buffer.hpp | $(BUILD_DIR)
+$(UNIT_BIN): host/unit_tests.cpp firmware/cobs.hpp firmware/crc16.hpp firmware/ring_buffer.hpp firmware/protocol.hpp firmware/failsafe_fsm.hpp | $(BUILD_DIR)
 	$(HOST_CXX) $(HOST_FLAGS) $< -o $@
 
 test-unit: $(UNIT_BIN)
